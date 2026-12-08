@@ -31,27 +31,24 @@ $(shell $(PYTHON) -c "import sys;print('{}.{}'.format(*sys.version_info[:2]))")
 # Use these tools from the development environment, if available.
 PRE_COMMIT  = $(call venvsearch,pre-commit)
 SPHINXBUILD = $(call venvsearch,sphinx-build)
+SPHINXINTL  = $(call venvsearch,sphinx-intl)
 TOMLQ       = $(call venvsearch,tomlq)
+
 
 # Get the Python egg name.  This kludge assumes package names are
 # always in kebab-case, but the Right Way requires understanding of
 # pip's or setuptools' internals.
 EGG_NAME = $(shell $(TOMLQ) -r '.project.name|split("-")|join("_")' pyproject.toml)
 
+# Prepare these translations of the documentation.
+TRANSLATIONS =
+
+# Configure Flask-Migrate to generate a database schema revision
+# automatically by default.
 
 # Configure Sphinx, optionally from an environment variable.
 SPHINXOPTS ?=
 
-# List in-use pre-commit hooks.
-PRE_COMMIT_HOOKS = \
-$(addprefix .git/hooks/, \
-	$(shell \
-		$(YQ) -r ".repos[].hooks[].stages | .[]?" .pre-commit-config.yaml \
-			2>/dev/null \
-		| sort -u \
-	) \
-	pre-commit \
-)
 
 # When adding an alias for a build artifact, add it to this list; cf.
 # https://www.gnu.org/software/make/manual/html_node/Phony-Targets.html.
@@ -61,14 +58,17 @@ $(addprefix .git/hooks/, \
 	clean \
 	docs \
 	docsclean \
+	flask \
 	gettext \
 	html \
-	pre-commit \
+	locale \
+	locales \
 	setup \
 	venv \
 
 # Set the default target when running `make`.
-all: .html
+all: html
+
 
 # Create the development environment.
 venv .venv:
@@ -83,9 +83,15 @@ setup $(EGG_NAME).egg-info: pyproject.toml .venv
 	touch $(EGG_NAME).egg-info
 	-rm -f .egg-info
 
+
 # Route these targets to Sphinx using its "make mode" option.
 gettext html: | $(EGG_NAME).egg-info
 	$(SPHINXBUILD) -M $@ docs build $(SPHINXOPTS) $(O)
+
+# Prepare or update message catalogs for translation.
+locale locales: $(addprefix docs/_locales/, $(TRANSLATIONS))
+docs/_locales/%: gettext | $(EGG_NAME).egg-info
+	$(SPHINXINTL) -c docs/conf.py update -p build -l $*
 
 
 # Build the documentation.
@@ -103,10 +109,22 @@ docs: | $(EGG_NAME).egg-info
 		|| git branch $$lb $$rb; \
 	done
 # Generate the index.
+
 	mkdir -p build/docs
-	cat /dev/null > build/versions.txt
-	VERSIONS=$$(git tag | sort -r); \
-	LATEST_VERSION=$$(git tag | sort -r | head -1); \
+	: > build/versions.txt
+	VERSIONS=$$(git tag --sort=-v:refname); \
+	for v in $$VERSIONS; do \
+		git cat-file -e refs/tags/$$v:docs/conf.py 2>/dev/null || continue; \
+		TRANSLATIONS=$$( \
+			echo en; \
+			git ls-tree -r --name-only refs/tags/$$v docs/_locales \
+			| xargs -r -n 1 basename \
+			| grep -v '^.gitignore$$' \
+		); \
+		echo { \"$$v\": $$(echo "$$TRANSLATIONS" | jq -cRn '[inputs]') } \
+		>> build/versions.txt; \
+	done
+	LATEST_VERSION=$$(head -1 build/versions.txt | jq -r 'keys[0]'); \
 	sed -e s/LATEST_VERSION/$$LATEST_VERSION/ \
 		docs/.index.html > build/docs/index.html
 	cat build/versions.txt | jq -s add > build/versions.json
@@ -118,18 +136,24 @@ docs: | $(EGG_NAME).egg-info
 	cp build/versions.json docs/conf.py docs/_templates/versions.html \
 		$(TMP)/build
 # Build the documentation for each translation of each version.
+	# Build the documentation for each translation of each version.
 	set -eux; \
 	. .venv/bin/activate; \
 	cd $(TMP); \
 	for v in $$(jq -r 'keys[]' build/versions.json); do \
-		env GIT_WORK_TREE=$(TMP) git checkout -f $$v; \
+		env GIT_WORK_TREE=$(TMP) git checkout -f refs/tags/$$v; \
+		mkdir -p docs/_templates; \
 		cp build/conf.py docs/conf.py; \
 		cp build/versions.html docs/_templates/versions.html; \
 		for l in $$(jq -r --arg v $$v '.[$$v][]' build/versions.json); do \
-			env CURRENT_VERSION=$$v \
-				sphinx-build -M html docs build \
-			mkdir -p build/docs/$$v; \
-			mv build/html build/docs/$$v/$$l; \
+			rm -rf build/html build/doctrees; \
+			if env CURRENT_VERSION=$$v CURRENT_LANGUAGE=$$l \
+				sphinx-build -M html docs build -D language=$$l; then \
+				mkdir -p build/docs/$$v; \
+				mv build/html build/docs/$$v/$$l; \
+			else \
+				echo "SKIPPING $$v/$$l: sphinx-build failed"; \
+			fi; \
 		done; \
 	done
 	(cd $(TMP)/build; tar cf - docs) | (cd build; tar xf -)
